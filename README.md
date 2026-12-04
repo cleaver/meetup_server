@@ -10,11 +10,11 @@ With Python, Ansible, and Docker Compose 2.24.4 or later installed, run:
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 tests/check_stack.py
+uv run --script tests/check_stack.py
 ansible-playbook -i meetup, --syntax-check ansible/deploy.yml
 ```
 
-The stack check also needs PyYAML and Jinja2, installed alongside Ansible in a normal Python environment. It downloads the pinned public release, verifies its checksum, renders the configuration, and checks published ports, auth settings and image pins. The lifecycle tests use mocked API calls to check ownership and fallback behavior. Add `--smoke` to the stack check to boot the pinned images on loopback and verify Keycloak signing keys, the Prosody configuration, the Jitsi browser configuration and bridge registration.
+The stack check declares PyYAML and Jinja2 inline. uv installs them in an isolated environment. If your Python environment already has both packages, you can also run it with `python3 tests/check_stack.py`. It downloads the pinned public release, verifies its checksum, renders the configuration, and checks published ports, auth settings and image pins. The lifecycle tests use mocked API calls to check ownership and fallback behavior. Add `--smoke` to the stack check to boot the pinned images on loopback and verify Keycloak signing keys, the Prosody configuration, the Jitsi browser configuration and bridge registration.
 
 ## Before the authorized cloud rehearsal
 

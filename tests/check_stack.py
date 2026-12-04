@@ -1,3 +1,8 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["Jinja2>=3.1,<4", "PyYAML>=6,<7"]
+# ///
+
 """Validate our rendered overlay against the actual pinned upstream release."""
 import argparse
 import hashlib
