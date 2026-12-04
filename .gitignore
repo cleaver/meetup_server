@@ -5,3 +5,5 @@
 /.vault-password
 .env
 __pycache__/
+/.env.1password
+/.env.1password-status
