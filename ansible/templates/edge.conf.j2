@@ -1,0 +1,45 @@
+load_module modules/ngx_stream_module.so;
+stream {
+    map $ssl_preread_server_name $meetup_backend {
+        {{ turn_hostname }} 127.0.0.1:5349;
+        default 127.0.0.1:8444;
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass $meetup_backend;
+        proxy_timeout 2h;
+    }
+}
+events {}
+http {
+    map $http_upgrade $meetup_connection {
+        default upgrade;
+        '' close;
+    }
+    server {
+        listen 127.0.0.1:8444 ssl;
+        server_name {{ meetup_hostname }};
+        ssl_certificate /etc/meetup-tls/fullchain.pem;
+        ssl_certificate_key /etc/meetup-tls/privkey.pem;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port 443;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $meetup_connection;
+        proxy_read_timeout 3600s;
+
+        location ^~ /realms/meetup/ {
+            proxy_pass http://127.0.0.1:18080;
+        }
+        location ^~ /resources/ {
+            proxy_pass http://127.0.0.1:18080;
+        }
+        location / {
+            proxy_pass http://127.0.0.1:8000;
+        }
+    }
+}

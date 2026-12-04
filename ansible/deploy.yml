@@ -1,0 +1,188 @@
+---
+- name: Install the meetup stack
+  hosts: meetup
+  become: true
+  gather_facts: true
+  vars_files: [release.yml]
+  vars:
+    root: /opt/meetup
+    archive: "{{ root }}/jitsi.tar.gz"
+    release_url: "https://codeload.github.com/jitsi/docker-jitsi-meet/tar.gz/refs/tags/{{ jitsi_release }}"
+    upstream: "{{ root }}/docker-jitsi-meet-{{ jitsi_release }}"
+    compose: [docker, compose, -p, meetup, -f, docker-compose.yml, -f, compose.meetup.yml]
+  tasks:
+    - name: Validate supported host and configuration
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == 'Debian'
+          - ansible_distribution_major_version == '13'
+          - ansible_architecture == 'x86_64'
+          - organizers | length > 0
+          - jicofo_password is match('^[a-f0-9]{64}$')
+          - jvb_password is match('^[a-f0-9]{64}$')
+          - turn_secret is match('^[a-f0-9]{64}$')
+      no_log: true
+
+    - name: Install Debian packages
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose, nginx, libnginx-mod-stream, coturn, ca-certificates]
+        update_cache: true
+        cache_valid_time: 3600
+        state: present
+
+    - name: Protect deployment directory
+      ansible.builtin.file:
+        path: "{{ root }}"
+        state: directory
+        mode: '0700'
+
+    - name: Fetch and verify upstream release
+      ansible.builtin.get_url:
+        url: "{{ release_url }}"
+        dest: "{{ archive }}"
+        checksum: "sha256:{{ jitsi_archive_sha256 }}"
+        mode: '0600'
+
+    - name: Extract upstream release
+      ansible.builtin.unarchive:
+        src: "{{ archive }}"
+        dest: "{{ root }}"
+        remote_src: true
+
+    - name: Create bind mount directories
+      ansible.builtin.file:
+        path: "{{ upstream }}/config/{{ item }}"
+        state: directory
+        owner: '1000'
+        group: '1000'
+        mode: '0750'
+      loop:
+        - web
+        - web/custom-ca
+        - prosody/config
+        - prosody/prosody-plugins-custom
+        - prosody/custom-ca
+        - jicofo
+        - jicofo/custom-ca
+        - jvb
+        - jvb/custom-ca
+        - storage/web
+        - storage/transcripts
+        - storage/prosody
+        - tmp/web-load-test
+        - tmp/web-crontabs
+
+    - name: Install Prosody overlay renderer
+      ansible.builtin.copy:
+        src: ../scripts/prosody-template.py
+        dest: "{{ root }}/prosody-template.py"
+        mode: '0700'
+
+    - name: Render the overlay against the verified upstream source
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ root }}/prosody-template.py"
+          - "{{ upstream }}/prosody/rootfs/defaults/conf.d/jitsi-meet.cfg.lua"
+      register: prosody_overlay
+      changed_when: false
+
+    - name: Install Prosody overlay
+      ansible.builtin.copy:
+        content: "{{ prosody_overlay.stdout }}\n"
+        dest: "{{ upstream }}/oidc-prosody.cfg.lua"
+        mode: '0644'
+      notify: Restart Jitsi containers
+
+    - name: Render Compose and browser configuration
+      ansible.builtin.template:
+        src: "{{ item.source }}"
+        dest: "{{ upstream }}/{{ item.destination }}"
+        mode: '0644'
+      loop:
+        - {source: compose.meetup.yml.j2, destination: compose.meetup.yml}
+        - {source: custom-config.js.j2, destination: config/web/custom-config.js}
+      notify: Restart Jitsi containers
+
+    - name: Install container credentials and organizer realm
+      ansible.builtin.template:
+        src: "{{ item.source }}"
+        dest: "{{ upstream }}/{{ item.destination }}"
+        mode: "{{ item.mode }}"
+        owner: "{{ item.owner }}"
+      loop:
+        - {source: jitsi.env.j2, destination: .env, mode: '0600', owner: root}
+        - {source: realm.json.j2, destination: realm.json, mode: '0600', owner: '1000'}
+      no_log: true
+      notify: Restart Jitsi containers
+
+    - name: Protect TLS directory
+      ansible.builtin.file:
+        path: /etc/meetup-tls
+        state: directory
+        group: turnserver
+        mode: '0750'
+
+    - name: Install renewed or cached TLS files
+      ansible.builtin.copy:
+        src: "{{ certificate_directory }}/{{ item }}"
+        dest: "/etc/meetup-tls/{{ item }}"
+        group: turnserver
+        mode: '0640'
+      loop: [fullchain.pem, privkey.pem]
+      no_log: true
+      notify: Restart public listeners
+
+    - name: Configure nginx TLS and SNI routing
+      ansible.builtin.template:
+        src: edge.conf.j2
+        dest: /etc/nginx/nginx.conf
+        mode: '0644'
+        validate: nginx -t -c %s
+      notify: Restart public listeners
+
+    - name: Configure authenticated coturn
+      ansible.builtin.template:
+        src: turnserver.conf.j2
+        dest: /etc/turnserver.conf
+        group: turnserver
+        mode: '0640'
+      no_log: true
+      notify: Restart public listeners
+
+    - name: Validate Compose configuration without exposing secrets
+      ansible.builtin.command:
+        argv: "{{ compose + ['config', '--quiet'] }}"
+        chdir: "{{ upstream }}"
+      no_log: true
+      changed_when: false
+
+    - name: Start the stack
+      ansible.builtin.command:
+        argv: "{{ compose + ['up', '-d', '--wait', '--wait-timeout', '180'] }}"
+        chdir: "{{ upstream }}"
+      register: compose_up
+      changed_when: "' Started' in compose_up.stderr or ' Created' in compose_up.stderr"
+
+    - name: Apply changed configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure listeners start after reboot
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [nginx, coturn]
+
+  handlers:
+    - name: Restart public listeners
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+      loop: [nginx, coturn]
+
+    - name: Restart Jitsi containers
+      ansible.builtin.command:
+        argv: "{{ compose + ['restart', 'web', 'prosody', 'jicofo', 'jvb'] }}"
+        chdir: "{{ upstream }}"
+      changed_when: true
