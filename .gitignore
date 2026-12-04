@@ -1,0 +1,7 @@
+/.state/
+/.ansible/
+/meetup.yml
+/vault.yml
+/.vault-password
+.env
+__pycache__/
