@@ -1,0 +1,29 @@
+{
+  "realm": "meetup",
+  "enabled": true,
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "clients": [{
+    "clientId": "jitsi",
+    "enabled": true,
+    "protocol": "openid-connect",
+    "publicClient": true,
+    "standardFlowEnabled": true,
+    "directAccessGrantsEnabled": false,
+    "redirectUris": ["https://{{ meetup_hostname }}/static/sso.html"],
+    "webOrigins": ["https://{{ meetup_hostname }}"],
+    "attributes": {
+      "pkce.code.challenge.method": "S256",
+      "post.logout.redirect.uris": "https://{{ meetup_hostname }}/static/logout.html"
+    }
+  }],
+  "users": [
+  {% for organizer in organizers %}
+    {
+      "username": {{ organizer.username | to_json }},
+      "enabled": true,
+      "credentials": [{"type": "password", "value": {{ organizer.password | to_json }}, "temporary": false}]
+    }{{ ',' if not loop.last else '' }}
+  {% endfor %}
+  ]
+}

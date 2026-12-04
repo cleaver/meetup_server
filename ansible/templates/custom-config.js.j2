@@ -1,0 +1,10 @@
+const meetupOIDC = 'https://{{ meetup_hostname }}/realms/meetup/protocol/openid-connect';
+config.tokenAuthUrl = meetupOIDC + '/auth?client_id=jitsi&response_type=code&scope=openid&state={state}&redirect_uri=https://{{ meetup_hostname }}/static/sso.html&code_challenge={code_challenge}&code_challenge_method=S256';
+config.tokenLogoutUrl = meetupOIDC + '/logout?post_logout_redirect_uri=https://{{ meetup_hostname }}/static/logout.html';
+config.tokenAuthInline = true;
+config.sso = {
+    ssoService: '{{ meetup_hostname }}',
+    tokenService: '{{ meetup_hostname }}/realms/meetup/protocol/openid-connect',
+    clientId: 'jitsi'
+};
+config.p2p.enabled = false;

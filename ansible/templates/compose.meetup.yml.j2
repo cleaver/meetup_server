@@ -1,0 +1,23 @@
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+  prosody:
+    extra_hosts:
+      - "{{ meetup_hostname }}:host-gateway"
+    volumes:
+      - ./oidc-prosody.cfg.lua:/defaults/conf.d/jitsi-meet.cfg.lua:ro
+    environment:
+      MEETUP_JWKS_URL: "https://{{ meetup_hostname }}/realms/meetup/protocol/openid-connect/certs"
+  keycloak:
+    image: quay.io/keycloak/keycloak:{{ keycloak_release }}
+    command: [start, --import-realm]
+    restart: unless-stopped
+    environment:
+      KC_HOSTNAME: "https://{{ meetup_hostname }}"
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./realm.json:/opt/keycloak/data/import/meetup-realm.json:ro
