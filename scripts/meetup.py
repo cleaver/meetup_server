@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -246,9 +247,30 @@ def certificate(config, hostnames):
     return lineage
 
 
+def track_primary_ip(api, server, labels, manifest, *, label=True):
+    address = server["public_net"]["ipv4"]
+    address_id = address["id"]
+    if not address_id or address_id != manifest.get("primary_ip_id", address_id):
+        raise RuntimeError("Server public IP differs from the event manifest")
+    public_ip = api.request("GET", f"/primary_ips/{address_id}")["primary_ip"]
+    if public_ip["assignee_id"] != server["id"] or not public_ip["auto_delete"]:
+        raise RuntimeError("Expected a server-owned, auto-delete public IPv4")
+    existing = public_ip.get("labels", {})
+    if any(key in existing and existing[key] != value for key, value in labels.items()):
+        raise RuntimeError("Primary IP has conflicting ownership labels")
+    if label and any(existing.get(key) != value for key, value in labels.items()):
+        api.request("PUT", f"/primary_ips/{address_id}", {"labels": {**existing, **labels}})
+    manifest["primary_ip_id"] = address_id
+    save_manifest(manifest)
+
+
+def known_hosts_path(manifest):
+    return STATE / f"{manifest['event']}-{manifest['server_id']}.known_hosts"
+
+
 def deploy(config, manifest, ip, lineage):
     ssh_key = Path(config["ssh_private_key"]).expanduser().resolve()
-    known_hosts = STATE / f"{manifest['event']}-{manifest['server_id']}.known_hosts"
+    known_hosts = known_hosts_path(manifest)
     ssh_options = shlex.join([
         "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "StrictHostKeyChecking=accept-new",
@@ -300,13 +322,20 @@ def check_public_services(hostnames, ip, *, resolve):
         raise RuntimeError("TURN TLS handshake failed")
 
 
-def up(api, cf, config, name, labels, manifest):
+def up(api, cf, config, name, labels, manifest, allocate_only):
     for hostname in manifest["hostnames"]:
         record = dns_record(cf, manifest["zone"], hostname)
         if record and (record.get("comment") != f"{LABEL}: {name}"
                        or record.get("content") != manifest.get("ip")):
             raise RuntimeError(f"Cloudflare record for {hostname} is outside this event")
-    lineage = certificate(config, manifest["hostnames"])
+    if not allocate_only:
+        for executable in ("ansible-playbook", "certbot", "curl", "openssl"):
+            if not shutil.which(executable):
+                raise RuntimeError(f"Missing required controller executable: {executable}")
+        for path in (ROOT / "vault.yml", Path(config["ssh_private_key"]).expanduser()):
+            if not path.is_file():
+                raise RuntimeError(f"Missing required controller file: {path}")
+        lineage = certificate(config, manifest["hostnames"])
     server = by_name(api, "servers", name, labels)
     if server:
         remember_id(manifest, "server_id", server)
@@ -325,6 +354,11 @@ def up(api, cf, config, name, labels, manifest):
     ip = str(ipaddress.IPv4Address(net["ipv4"]["ip"]))
     manifest["ip"] = ip
     save_manifest(manifest)
+    track_primary_ip(api, server, labels, manifest)
+    if allocate_only:
+        print(f"Allocated server {server['id']} at {ip}. Expected known-hosts file: "
+              f"{known_hosts_path(manifest)}")
+        return
     deploy(config, manifest, ip, lineage)
     wait_for_services(manifest["hostnames"], ip, resolve=False)
     for hostname in manifest["hostnames"]:
@@ -352,15 +386,9 @@ def down(api, cf, name, labels, manifest, apply):
         remember_id(manifest, "server_id", server)
         addr = server["public_net"]["ipv4"]
         manifest.setdefault("ip", addr["ip"])
-        if manifest["ip"] != addr["ip"] or not addr["id"]:
+        if manifest["ip"] != addr["ip"]:
             raise RuntimeError("Server public IP differs from the event manifest")
-        public_ip = api.request("GET", f"/primary_ips/{addr['id']}")["primary_ip"]
-        if public_ip["assignee_id"] != server["id"]:
-            raise RuntimeError("Primary IP is assigned outside this event")
-        if not public_ip["auto_delete"]:
-            raise RuntimeError("Primary IPv4 auto-delete is disabled. Reconcile it in Console first.")
-        manifest["primary_ip_id"] = public_ip["id"]
-        save_manifest(manifest)
+        track_primary_ip(api, server, labels, manifest, label=apply)
     if firewall:
         remember_id(manifest, "firewall_id", firewall)
         verify_firewall_scope(firewall, manifest.get("server_id"))
@@ -386,12 +414,15 @@ def down(api, cf, name, labels, manifest, apply):
     ip_id = manifest.get("primary_ip_id")
     if ip_id:
         try:
-            api.request("GET", f"/primary_ips/{ip_id}")
+            remaining = api.request("GET", f"/primary_ips/{ip_id}")["primary_ip"]
         except APIError as error:
             if error.code != "not_found":
                 raise
         else:
-            raise RuntimeError(f"Primary IP {ip_id} remains after teardown. Inspect it in Console.")
+            if (remaining["assignee_id"] is not None or remaining["ip"] != manifest.get("ip")
+                    or any(remaining.get("labels", {}).get(k) != v for k, v in labels.items())):
+                raise RuntimeError(f"Primary IP {ip_id} remains without confirmed ownership. Inspect it in Console.")
+            api.request("DELETE", f"/primary_ips/{ip_id}")
     if firewall:
         api.request("DELETE", f"/firewalls/{firewall['id']}")
     (STATE / "event.json").unlink()
@@ -405,12 +436,17 @@ def main():
     parser.add_argument("event", nargs="?")
     parser.add_argument("--expires")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--allocate-only", action="store_true")
     args = parser.parse_args()
+    if args.allocate_only and args.command != "up":
+        parser.error("--allocate-only is available with up")
+    if args.apply and args.command != "down":
+        parser.error("--apply is available with down")
     api = API("https://api.hetzner.cloud/v1", os.environ["HCLOUD_TOKEN"])
     if args.command == "status":
         now = int(datetime.now(timezone.utc).timestamp())
         expired = False
-        for kind in ("servers", "firewalls"):
+        for kind in ("servers", "firewalls", "primary_ips"):
             for resource in api.resources(kind, label_selector=f"managed-by={LABEL}"):
                 expiry = resource["labels"].get("expires", "")
                 stale = not expiry.isdigit() or int(expiry) <= now
@@ -439,7 +475,7 @@ def main():
         labels = {"managed-by": LABEL, "event": args.event, "project": config["project_slug"],
                   "expires": manifest["expiry"]}
         if args.command == "up":
-            up(api, cf, config, name, labels, manifest)
+            up(api, cf, config, name, labels, manifest, args.allocate_only)
         else:
             down(api, cf, name, labels, manifest, args.apply)
     return 0

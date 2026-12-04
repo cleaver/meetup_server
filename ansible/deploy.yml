@@ -174,6 +174,17 @@
         state: started
       loop: [nginx, coturn]
 
+    - name: Wait for Jicofo to register a videobridge
+      ansible.builtin.command:
+        argv: "{{ compose + ['logs', '--no-color', 'jicofo'] }}"
+        chdir: "{{ upstream }}"
+      register: jicofo_log
+      changed_when: false
+      until: "'Added new videobridge' in jicofo_log.stdout"
+      retries: 15
+      delay: 4
+      no_log: true
+
   handlers:
     - name: Restart public listeners
       ansible.builtin.systemd_service:
