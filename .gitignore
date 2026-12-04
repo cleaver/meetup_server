@@ -1,6 +1,6 @@
 /.state/
 /.ansible/
-/meetup.yml
+/meetup.json
 /vault.yml
 /.vault-password
 .env

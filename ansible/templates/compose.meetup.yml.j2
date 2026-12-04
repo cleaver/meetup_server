@@ -1,16 +1,22 @@
 services:
   web:
+    image: ghcr.io/jitsi/web:{{ jitsi_release }}@{{ jitsi_images.web }}
     ports: !override
       - "127.0.0.1:8000:8000"
   prosody:
+    image: ghcr.io/jitsi/prosody:{{ jitsi_release }}@{{ jitsi_images.prosody }}
     extra_hosts:
       - "{{ meetup_hostname }}:host-gateway"
     volumes:
       - ./oidc-prosody.cfg.lua:/defaults/conf.d/jitsi-meet.cfg.lua:ro
     environment:
       MEETUP_JWKS_URL: "https://{{ meetup_hostname }}/realms/meetup/protocol/openid-connect/certs"
+  jicofo:
+    image: ghcr.io/jitsi/jicofo:{{ jitsi_release }}@{{ jitsi_images.jicofo }}
+  jvb:
+    image: ghcr.io/jitsi/jvb:{{ jitsi_release }}@{{ jitsi_images.jvb }}
   keycloak:
-    image: quay.io/keycloak/keycloak:{{ keycloak_release }}
+    image: quay.io/keycloak/keycloak:{{ keycloak_release }}@{{ keycloak_digest }}
     command: [start, --import-realm]
     restart: unless-stopped
     environment:

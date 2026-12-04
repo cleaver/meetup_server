@@ -1,0 +1,9 @@
+---
+# Encrypt the populated copy as vault.yml. Generate each service secret independently
+# with openssl rand -hex 32. Use a strong password for each organizer.
+jicofo_password: REPLACE
+jvb_password: REPLACE
+turn_secret: REPLACE
+organizers:
+  - username: organizer
+    password: REPLACE
