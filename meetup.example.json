@@ -1,7 +1,7 @@
 {
   "project_slug": "elixir-meetup",
-  "meetup_hostname": "exmtl.luumind.com",
-  "turn_hostname": "turn.exmtl.luumind.com",
+  "meetup_hostname": "exmtl.cheapstack.org",
+  "turn_hostname": "turn.exmtl.cheapstack.org",
   "cloudflare_zone_id": "replace-with-zone-id",
   "ssh_key_id": 0,
   "ssh_private_key": "~/.ssh/meetup",
