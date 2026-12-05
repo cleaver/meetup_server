@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -68,7 +69,7 @@ class LifecycleTest(unittest.TestCase):
             {"location": "ash", "type": "cpx31"},
             {"location": "hil", "type": "cpx31"},
         ]}
-        server, action = meetup.create_server(client, config, self.name, self.labels, {"id": 20})
+        server, action = meetup.create_server(client, config, self.name, self.labels, {"id": 20}, "#cloud-config")
         self.assertEqual(server["id"], 10)
         self.assertIsNone(action)
         requests = [call.args[2] for call in client.request.call_args_list]
@@ -83,5 +84,38 @@ class LifecycleTest(unittest.TestCase):
             {"location": "hil", "type": "cpx31"},
         ]}
         with self.assertRaises(TimeoutError):
-            meetup.create_server(client, config, self.name, self.labels, {"id": 20})
+            meetup.create_server(client, config, self.name, self.labels, {"id": 20}, "#cloud-config")
         self.assertEqual(client.request.call_count, 1)
+
+    def test_tailnet_bootstrap_keeps_auth_key_out_of_command(self):
+        key = "tskey-auth-placeholder"
+        raw = meetup.tailscale_bootstrap(self.name, key)
+        header, payload = raw.split("\n", 1)
+        self.assertEqual(header, "#cloud-config")
+        config = json.loads(payload)
+        self.assertEqual(config["write_files"][0]["content"], key)
+        self.assertNotIn(key, str(config["runcmd"]))
+
+    def test_tailnet_address_requires_tag_and_preserves_identity(self):
+        peer = {"HostName": self.name, "ID": "node-id", "Online": True,
+                "Tags": ["tag:meetup"], "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.64.1.2"]}
+        status = {"Peer": {"public-key": peer}}
+        manifest = {"tailnet_name": self.name}
+        self.assertEqual(meetup.tailnet_address(status, manifest, "tag:meetup"),
+                         ("100.64.1.2", "node-id"))
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            meetup.tailnet_address(status, manifest, "tag:other")
+        manifest["tailnet_id"] = "different-node-id"
+        with self.assertRaisesRegex(RuntimeError, "identity changed"):
+            meetup.tailnet_address(status, manifest, "tag:meetup")
+
+    def test_cloud_firewall_excludes_public_ssh(self):
+        client = Mock()
+        client.resources.return_value = []
+        client.request.return_value = {"firewall": {"id": 1, "rules": [], "applied_to": []},
+                                       "actions": []}
+        with patch.object(meetup, "save_manifest"):
+            meetup.reconcile_firewall(client, self.name, self.labels, {}, None)
+        rules = client.request.call_args_list[0].args[2]["rules"]
+        self.assertEqual({(rule["protocol"], rule["port"]) for rule in rules},
+                         {("tcp", "443"), ("udp", "10000")})

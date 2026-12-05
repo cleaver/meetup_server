@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -157,7 +158,8 @@ def manifest_for(args, config):
     expires = datetime.fromisoformat(args.expires)
     if expires.utcoffset() is None or expires <= datetime.now(timezone.utc):
         raise ValueError("Expiry must be a future timestamp with an explicit timezone")
-    manifest = {**identity, "expiry": str(int(expires.timestamp()))}
+    manifest = {**identity, "expiry": str(int(expires.timestamp())),
+                "tailnet_name": f"meetup-{secrets.token_hex(8)}"}
     save_manifest(manifest)
     return manifest
 
@@ -169,12 +171,80 @@ def remember_id(manifest, key, resource):
     save_manifest(manifest)
 
 
-def create_server(api, config, name, labels, firewall):
+def tailscale_bootstrap(hostname, auth_key):
+    if not re.fullmatch(r"tskey-auth-[A-Za-z0-9-]+", auth_key):
+        raise ValueError("Set TAILSCALE_AUTH_KEY to a fresh ephemeral Tailscale auth key")
+    # Cloud-init launches this as root. Keep the one-time key out of its command log.
+    script = """set -eu
+key=/run/meetup-tailscale.key
+trap 'rm -f "$key"' EXIT
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y ca-certificates curl
+curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list
+apt-get update
+apt-get install -y tailscale
+systemctl enable --now tailscaled
+tailscale up --auth-key=file:"$key" --hostname="$1" --timeout=60s
+"""
+    config = {
+        "write_files": [{
+            "path": "/run/meetup-tailscale.key", "permissions": "0600", "content": auth_key,
+        }],
+        "runcmd": [["/bin/sh", "-c", script, "meetup-bootstrap", hostname]],
+    }
+    return "#cloud-config\n" + json.dumps(config)
+
+
+def tailnet_status():
+    lines = subprocess.check_output(["tailscale", "status", "--json"], text=True)
+    status = json.loads(lines)
+    if status.get("BackendState") != "Running":
+        raise RuntimeError("Connect the controller to the meetup tailnet first")
+    return status
+
+
+def tailnet_address(status, manifest, required_tag):
+    peer = only((peer for peer in (status.get("Peer") or {}).values()
+                 if peer.get("HostName") == manifest["tailnet_name"]), manifest["tailnet_name"])
+    if not peer or not peer.get("Online"):
+        return None
+    if required_tag not in (peer.get("Tags") or []):
+        raise RuntimeError(f"Meetup tailnet device is missing {required_tag}")
+    if not peer.get("ID") or peer["ID"] != manifest.get("tailnet_id", peer["ID"]):
+        raise RuntimeError("Meetup tailnet device identity changed")
+    addresses = (ipaddress.ip_address(ip) for ip in peer.get("TailscaleIPs", []))
+    ssh_ip = next((str(ip) for ip in addresses if ip in ipaddress.ip_network("100.64.0.0/10")), None)
+    return (ssh_ip, peer["ID"]) if ssh_ip else None
+
+
+def wait_for_tailnet(manifest, tag):
+    print(f"Waiting for tailnet device {manifest['tailnet_name']}", flush=True)
+    deadline = time.monotonic() + 480
+    while time.monotonic() < deadline:
+        target = tailnet_address(tailnet_status(), manifest, tag)
+        if target:
+            ssh_ip, node_id = target
+            try:
+                with socket.create_connection((ssh_ip, 22), timeout=3):
+                    pass
+            except OSError:
+                pass
+            else:
+                manifest["tailnet_id"] = node_id
+                save_manifest(manifest)
+                return ssh_ip
+        time.sleep(5)
+    raise RuntimeError("Tailnet SSH did not become reachable. Check cloud-init and tailnet grants.")
+
+
+def create_server(api, config, name, labels, firewall, user_data):
     for plan in config["plans"]:
         print(f"Trying {plan['location']} {plan['type']}", flush=True)
         try:
             response = api.request("POST", "/servers", {
-                "name": name, "labels": labels, "image": "debian-13",
+                "name": name, "labels": labels, "image": "debian-13", "user_data": user_data,
                 "location": plan["location"], "server_type": plan["type"],
                 "ssh_keys": [config["ssh_key_id"]],
                 "firewalls": [{"firewall": firewall["id"]}],
@@ -190,10 +260,8 @@ def create_server(api, config, name, labels, firewall):
     raise RuntimeError("No approved plan has capacity")
 
 
-def reconcile_firewall(api, config, name, labels, manifest, server):
+def reconcile_firewall(api, name, labels, manifest, server):
     rules = [
-        {"direction": "in", "protocol": "tcp", "port": "22",
-         "source_ips": [str(ipaddress.IPv4Network(config["ssh_source"]))]},
         {"direction": "in", "protocol": "tcp", "port": "443", "source_ips": ["0.0.0.0/0"]},
         {"direction": "in", "protocol": "udp", "port": "10000", "source_ips": ["0.0.0.0/0"]},
     ]
@@ -268,24 +336,16 @@ def known_hosts_path(manifest):
     return STATE / f"{manifest['event']}-{manifest['server_id']}.known_hosts"
 
 
-def deploy(config, manifest, ip, lineage):
+def deploy(config, manifest, ip, ssh_ip, lineage):
     ssh_key = Path(config["ssh_private_key"]).expanduser().resolve()
     known_hosts = known_hosts_path(manifest)
     ssh_options = shlex.join([
         "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "StrictHostKeyChecking=accept-new",
     ])
-    for _ in range(60):
-        try:
-            with socket.create_connection((ip, 22), timeout=3):
-                break
-        except OSError:
-            time.sleep(3)
-    else:
-        raise RuntimeError("SSH did not become reachable from the approved source")
     inventory = STATE / "inventory.json"
     inventory.write_text(json.dumps({"meetup": {"hosts": {"event": {
-        "ansible_host": ip, "ansible_user": "root", "ansible_ssh_common_args": ssh_options,
+        "ansible_host": ssh_ip, "ansible_user": "root", "ansible_ssh_common_args": ssh_options,
         "ansible_ssh_private_key_file": str(ssh_key), "meetup_ip": ip,
         "meetup_hostname": manifest["hostnames"][0], "turn_hostname": manifest["hostnames"][1],
         "certificate_directory": str(lineage),
@@ -323,6 +383,13 @@ def check_public_services(hostnames, ip, *, resolve):
 
 
 def up(api, cf, config, name, labels, manifest, allocate_only):
+    auth_key = os.environ.pop("TAILSCALE_AUTH_KEY", "")
+    if not manifest.get("tailnet_name"):
+        raise RuntimeError("This event predates tailnet SSH. Tear it down before provisioning again.")
+    tag = config["tailscale_tag"]
+    if not re.fullmatch(r"tag:[a-zA-Z0-9-]+", tag):
+        raise ValueError("Set tailscale_tag to the VM's tag, such as tag:meetup")
+    tailnet_status()
     for hostname in manifest["hostnames"]:
         record = dns_record(cf, manifest["zone"], hostname)
         if record and (record.get("comment") != f"{LABEL}: {name}"
@@ -339,11 +406,14 @@ def up(api, cf, config, name, labels, manifest, allocate_only):
     server = by_name(api, "servers", name, labels)
     if server:
         remember_id(manifest, "server_id", server)
-    firewall = reconcile_firewall(api, config, name, labels, manifest, server)
+    user_data = None
+    if not server and "server_id" not in manifest:
+        user_data = tailscale_bootstrap(manifest["tailnet_name"], auth_key)
+    firewall = reconcile_firewall(api, name, labels, manifest, server)
     if not server:
         if "server_id" in manifest:
             raise RuntimeError("Recorded server is missing. Reconcile teardown before recreating.")
-        server, action = create_server(api, config, name, labels, firewall)
+        server, action = create_server(api, config, name, labels, firewall, user_data)
         remember_id(manifest, "server_id", server)
         wait_action(api, action)
     remember_id(manifest, "server_id", server)
@@ -355,11 +425,12 @@ def up(api, cf, config, name, labels, manifest, allocate_only):
     manifest["ip"] = ip
     save_manifest(manifest)
     track_primary_ip(api, server, labels, manifest)
+    ssh_ip = wait_for_tailnet(manifest, tag)
     if allocate_only:
-        print(f"Allocated server {server['id']} at {ip}. Expected known-hosts file: "
+        print(f"Allocated server {server['id']} at tailnet address {ssh_ip}. Expected known-hosts file: "
               f"{known_hosts_path(manifest)}")
         return
-    deploy(config, manifest, ip, lineage)
+    deploy(config, manifest, ip, ssh_ip, lineage)
     wait_for_services(manifest["hostnames"], ip, resolve=False)
     for hostname in manifest["hostnames"]:
         manage_dns(cf, manifest["zone"], hostname, name, ip)

@@ -5,7 +5,7 @@
   "cloudflare_zone_id": "replace-with-zone-id",
   "ssh_key_id": 0,
   "ssh_private_key": "~/.ssh/meetup",
-  "ssh_source": "192.0.2.10/32",
+  "tailscale_tag": "tag:meetup",
   "acme_email": "replace@example.com",
   "acme_directory": "~/.local/state/meetup-acme",
   "acme_credentials": "~/.config/meetup/cloudflare-acme.ini",

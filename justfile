@@ -13,11 +13,11 @@ smoke:
 
 # Provision an event. Omit expiry when retrying an existing event.
 up event expiry="":
-    op run --env-file=.env.1password -- python3 scripts/meetup.py up {{quote(event)}} {{if expiry == "" { "" } else { "--expires " + quote(expiry) }}}
+    op run --env-file=.env.1password --env-file=.env.1password-tailscale -- python3 scripts/meetup.py up {{quote(event)}} {{if expiry == "" { "" } else { "--expires " + quote(expiry) }}}
 
 # Allocate the VM and pause so you can verify its SSH host key.
 allocate event expiry:
-    op run --env-file=.env.1password -- python3 scripts/meetup.py up {{quote(event)}} --expires {{quote(expiry)}} --allocate-only
+    op run --env-file=.env.1password --env-file=.env.1password-tailscale -- python3 scripts/meetup.py up {{quote(event)}} --expires {{quote(expiry)}} --allocate-only
 
 # Check for expired meetup resources using a read-only token.
 status:
