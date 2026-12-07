@@ -339,13 +339,29 @@ def known_hosts_path(manifest):
 def deploy(config, manifest, ip, ssh_ip, lineage):
     ssh_key = Path(config["ssh_private_key"]).expanduser().resolve()
     known_hosts = known_hosts_path(manifest)
-    ssh_options = shlex.join([
+    ssh_options = [
         "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "StrictHostKeyChecking=accept-new",
-    ])
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+    ]
+    probe = subprocess.run(
+        ["ssh", *ssh_options, "-i", str(ssh_key), f"root@{ssh_ip}", "true"],
+        capture_output=True, text=True,
+    )
+    if probe.returncode:
+        detail = probe.stderr.strip()
+        if "Permission denied" in detail:
+            raise RuntimeError(
+                f"The meetup SSH key could not authenticate. If passphrase-protected, run "
+                f"`ssh-add {shlex.quote(str(ssh_key))}` in the terminal running just, "
+                "then retry. Verify the matching public key was imported in Hetzner if this persists."
+            )
+        raise RuntimeError(f"Tailnet SSH preflight failed: {detail}")
     inventory = STATE / "inventory.json"
     inventory.write_text(json.dumps({"meetup": {"hosts": {"event": {
-        "ansible_host": ssh_ip, "ansible_user": "root", "ansible_ssh_common_args": ssh_options,
+        "ansible_host": ssh_ip, "ansible_user": "root", "ansible_ssh_common_args": shlex.join(ssh_options),
         "ansible_ssh_private_key_file": str(ssh_key), "meetup_ip": ip,
         "meetup_hostname": manifest["hostnames"][0], "turn_hostname": manifest["hostnames"][1],
         "certificate_directory": str(lineage),

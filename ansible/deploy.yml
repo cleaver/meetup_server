@@ -9,14 +9,14 @@
     archive: "{{ root }}/jitsi.tar.gz"
     release_url: "https://codeload.github.com/jitsi/docker-jitsi-meet/tar.gz/refs/tags/{{ jitsi_release }}"
     upstream: "{{ root }}/docker-jitsi-meet-{{ jitsi_release }}"
-    compose: [docker, compose, -p, meetup, -f, docker-compose.yml, -f, compose.meetup.yml]
+    compose: [/usr/bin/docker, compose, -p, meetup, -f, docker-compose.yml, -f, compose.meetup.yml]
   tasks:
     - name: Validate supported host and configuration
       ansible.builtin.assert:
         that:
-          - ansible_distribution == 'Debian'
-          - ansible_distribution_major_version == '13'
-          - ansible_architecture == 'x86_64'
+          - ansible_facts['distribution'] == 'Debian'
+          - ansible_facts['distribution_major_version'] == '13'
+          - ansible_facts['architecture'] == 'x86_64'
           - organizers | length > 0
           - jicofo_password is match('^[a-f0-9]{64}$')
           - jvb_password is match('^[a-f0-9]{64}$')
@@ -25,10 +25,21 @@
 
     - name: Install Debian packages
       ansible.builtin.apt:
-        name: [docker.io, docker-compose, nginx, libnginx-mod-stream, coturn, ca-certificates]
+        name: [docker.io, docker-cli, docker-compose, nginx, libnginx-mod-stream, coturn, ca-certificates]
         update_cache: true
         cache_valid_time: 3600
         state: present
+
+    - name: Check Docker Compose is available
+      ansible.builtin.command:
+        argv: [/usr/bin/docker, compose, version]
+      changed_when: false
+
+    - name: Enable and start the Docker daemon
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
 
     - name: Protect deployment directory
       ansible.builtin.file:
@@ -167,12 +178,23 @@
     - name: Apply changed configuration
       ansible.builtin.meta: flush_handlers
 
+    - name: Check whether the event listeners have completed initial setup
+      ansible.builtin.stat:
+        path: "{{ root }}/listeners-ready"
+      register: listeners_ready
+
     - name: Ensure listeners start after reboot
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         enabled: true
-        state: started
+        state: "{{ 'started' if listeners_ready.stat.exists else 'restarted' }}"
       loop: [nginx, coturn]
+
+    - name: Record successful initialization of the event listeners
+      ansible.builtin.copy:
+        content: "Event listeners configured\n"
+        dest: "{{ root }}/listeners-ready"
+        mode: '0600'
 
     - name: Wait for Jicofo to register a videobridge
       ansible.builtin.command:
