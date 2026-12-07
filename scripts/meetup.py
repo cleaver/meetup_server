@@ -372,15 +372,35 @@ def deploy(config, manifest, ip, ssh_ip, lineage):
     ], check=True, env=dict(os.environ, ANSIBLE_LOCAL_TEMP=str(STATE / "ansible-tmp")))
 
 
-def check_public_services(hostnames, ip, *, resolve):
-    hostname, turn_hostname = hostnames
+def check_public_dns(hostnames, ip):
     for name in hostnames:
-        if resolve:
+        request = Request(
+            "https://cloudflare-dns.com/dns-query?" + urlencode({"name": name, "type": "A"}),
+            headers={"Accept": "application/dns-json"},
+        )
+        with urlopen(request, timeout=10) as response:
+            data = json.load(response)
+        addresses = {answer["data"] for answer in data.get("Answer", []) if answer["type"] == 1}
+        if data["Status"] != 0 or addresses != {ip}:
+            found = ", ".join(sorted(addresses)) or "no A record"
+            raise RuntimeError(f"{name}: public DNS returned {found}, expected {ip}")
+
+
+def warn_local_dns(hostnames, ip):
+    for name in hostnames:
+        try:
             addresses = {entry[4][0] for entry in socket.getaddrinfo(
                 name, 443, socket.AF_INET, socket.SOCK_STREAM
             )}
-            if addresses != {ip}:
-                raise RuntimeError(f"Expected {name} to resolve to {ip}")
+        except socket.gaierror:
+            addresses = set()
+        if addresses != {ip}:
+            print(f"Local DNS has not caught up for {name}. Your browser may need another "
+                  "resolver or time for the cached answer to expire.", file=sys.stderr)
+
+
+def check_public_services(hostnames, ip):
+    hostname, turn_hostname = hostnames
     for path in ("/config.js", "/realms/meetup/protocol/openid-connect/certs"):
         result = subprocess.run([
             "curl", "--fail", "--silent", "--show-error", "--max-time", "15",
@@ -447,20 +467,25 @@ def up(api, cf, config, name, labels, manifest, allocate_only):
               f"{known_hosts_path(manifest)}")
         return
     deploy(config, manifest, ip, ssh_ip, lineage)
-    wait_for_services(manifest["hostnames"], ip, resolve=False)
+    wait_for_check("Checking public HTTPS and TURN TLS by IP", check_public_services, manifest["hostnames"], ip)
+    print("Publishing event DNS records", flush=True)
     for hostname in manifest["hostnames"]:
         manage_dns(cf, manifest["zone"], hostname, name, ip)
-    wait_for_services(manifest["hostnames"], ip, resolve=True)
+    wait_for_check("Waiting for public DNS", check_public_dns, manifest["hostnames"], ip)
+    warn_local_dns(manifest["hostnames"], ip)
     print("Deployed. Complete the browser, media and TURN rehearsal before opening the meeting.")
 
 
-def wait_for_services(hostnames, ip, *, resolve):
+def wait_for_check(message, check, hostnames, ip):
+    print(message, flush=True)
     for attempt in range(12):
         try:
-            check_public_services(hostnames, ip, resolve=resolve)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            check(hostnames, ip)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             if attempt == 11:
-                raise
+                raise RuntimeError(f"{message} failed: {error}") from error
+            if attempt == 0:
+                print(f"{error}. Retrying every 10 seconds.", flush=True)
             time.sleep(10)
         else:
             return
@@ -516,12 +541,44 @@ def down(api, cf, name, labels, manifest, apply):
     print("Teardown completed.")
 
 
+def watch_logs(service):
+    manifest = read_manifest()
+    inventory = STATE / "inventory.json"
+    if not manifest or not manifest.get("server_id") or not inventory.is_file():
+        raise RuntimeError("No deployed event found. Run just up first.")
+    host = json.loads(inventory.read_text())["meetup"]["hosts"]["event"]
+    options = shlex.split(host["ansible_ssh_common_args"])
+    if (host["meetup_ip"] != manifest.get("ip")
+            or f"UserKnownHostsFile={known_hosts_path(manifest)}" not in options):
+        raise RuntimeError("The SSH inventory does not belong to the current event")
+    if service in {"nginx", "coturn"}:
+        remote = shlex.join(["journalctl", "-u", service, "-n", "50", "-f", "--no-pager"])
+    else:
+        command = [
+            "/usr/bin/docker", "compose", "-p", "meetup", "-f", "docker-compose.yml",
+            "-f", "compose.meetup.yml", "logs", "--tail", "50", "--follow",
+        ]
+        if service != "stack":
+            command.append(service)
+        remote = (
+            "directory=$(/usr/bin/docker inspect --format "
+            "'{{ index .Config.Labels \"com.docker.compose.project.working_dir\" }}' meetup-web-1) "
+            '&& cd "$directory" && exec ' + shlex.join(command)
+        )
+    return subprocess.call([
+        "ssh", "-t", "-o", "StrictHostKeyChecking=yes", *options,
+        "-i", host["ansible_ssh_private_key_file"],
+        f"root@{ipaddress.IPv4Address(host['ansible_host'])}", remote,
+    ])
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["up", "down", "status"])
+    parser.add_argument("command", choices=["up", "down", "status", "logs"])
     parser.add_argument("event", nargs="?")
     parser.add_argument("--expires")
+    parser.add_argument("--service", choices=["stack", "web", "prosody", "jicofo", "jvb", "keycloak", "nginx", "coturn"], default="stack")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--allocate-only", action="store_true")
     args = parser.parse_args()
@@ -529,6 +586,8 @@ def main():
         parser.error("--allocate-only is available with up")
     if args.apply and args.command != "down":
         parser.error("--apply is available with down")
+    if args.command == "logs":
+        return watch_logs(args.service)
     api = API("https://api.hetzner.cloud/v1", os.environ["HCLOUD_TOKEN"])
     if args.command == "status":
         now = int(datetime.now(timezone.utc).timestamp())
@@ -571,5 +630,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"meetup: {error}")

@@ -26,3 +26,7 @@ status:
 # Preview teardown, or pass --apply to remove event resources.
 down event apply="":
     python3 scripts/meetup-with-secrets.py down {{quote(event)}} {{if apply == "" { "" } else { quote(apply) }}}
+
+# Follow logs on the active event VM over Tailscale.
+logs service="stack":
+    python3 scripts/meetup.py logs --service {{quote(service)}}

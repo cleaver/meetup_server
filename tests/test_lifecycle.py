@@ -1,5 +1,7 @@
 import importlib.util
+from io import BytesIO, StringIO
 import json
+import socket
 from pathlib import Path
 import tempfile
 import unittest
@@ -119,3 +121,18 @@ class LifecycleTest(unittest.TestCase):
         rules = client.request.call_args_list[0].args[2]["rules"]
         self.assertEqual({(rule["protocol"], rule["port"]) for rule in rules},
                          {("tcp", "443"), ("udp", "10000")})
+
+
+    def test_public_dns_verification_ignores_stale_local_dns(self):
+        data = {"Status": 0, "Answer": [{"type": 1, "data": self.ip}]}
+        with (patch.object(meetup, "urlopen", return_value=BytesIO(json.dumps(data).encode())),
+              patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(-5, "No address")),
+              patch("sys.stderr", new_callable=StringIO) as warnings):
+            meetup.check_public_dns([self.hostname], self.ip)
+            meetup.warn_local_dns([self.hostname], self.ip)
+        self.assertIn("Local DNS has not caught up", warnings.getvalue())
+
+    def test_public_dns_rejects_missing_address(self):
+        with patch.object(meetup, "urlopen", return_value=BytesIO(b'{"Status": 0}')):
+            with self.assertRaisesRegex(RuntimeError, "public DNS returned no A record"):
+                meetup.check_public_dns([self.hostname], self.ip)
