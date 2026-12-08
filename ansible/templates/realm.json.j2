@@ -3,6 +3,15 @@
   "enabled": true,
   "registrationAllowed": false,
   "resetPasswordAllowed": false,
+  "requiredActions": [{
+    "alias": "VERIFY_PROFILE",
+    "name": "Verify Profile",
+    "providerId": "VERIFY_PROFILE",
+    "enabled": false,
+    "defaultAction": false,
+    "priority": 90,
+    "config": {}
+  }],
   "clients": [{
     "clientId": "jitsi",
     "enabled": true,
@@ -10,6 +19,17 @@
     "publicClient": true,
     "standardFlowEnabled": true,
     "directAccessGrantsEnabled": false,
+    "fullScopeAllowed": false,
+    "protocolMappers": [{
+      "name": "Jitsi access token audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {
+        "included.custom.audience": "{{ jitsi_audience }}",
+        "access.token.claim": "true",
+        "id.token.claim": "false"
+      }
+    }],
     "redirectUris": ["https://{{ meetup_hostname }}/static/sso.html"],
     "webOrigins": ["https://{{ meetup_hostname }}"],
     "attributes": {

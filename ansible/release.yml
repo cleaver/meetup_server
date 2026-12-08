@@ -1,6 +1,9 @@
 jitsi_release: stable-11509-2
 jitsi_archive_sha256: 3f0c3a94301dc278971c378acf34d0741551879525ed7347d41088facab0812c
 keycloak_release: "26.8.2"
+# Bump when changing realm settings. Keycloak imports only into an empty store.
+keycloak_realm_revision: "2"
+jitsi_audience: jitsi
 jitsi_images:
   web: sha256:8ecf685e42f060726b02e45b8f50568129162bff16d0cb9f3986afadeef2de8d
   prosody: sha256:75dc37e156d86f84f30e3f541d57c261bfaa5e4e95ab1acc900104d93daf9053

@@ -17,6 +17,8 @@ services:
     networks: [meet.jitsi]
     image: quay.io/keycloak/keycloak:{{ keycloak_release }}@{{ keycloak_digest }}
     command: [start, --import-realm]
+    labels:
+      meetup.realm-revision: "{{ keycloak_realm_revision }}"
     restart: unless-stopped
     environment:
       KC_HOSTNAME: "https://{{ meetup_hostname }}"
