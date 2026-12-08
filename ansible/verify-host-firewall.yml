@@ -1,0 +1,22 @@
+---
+- name: Check the VM firewall is active
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, status]
+  environment:
+    LC_ALL: C
+  register: ufw_status
+  changed_when: false
+  failed_when: >-
+    ufw_status.rc != 0 or 'Status: active' not in ufw_status.stdout
+
+- name: Check Docker's public ingress guard is installed
+  ansible.builtin.command:
+    argv: [/usr/sbin/nft, list, chain, inet, meetup_public, ingress]
+  register: ingress_guard
+  changed_when: false
+  failed_when: ingress_guard.rc != 0 or 'hook prerouting' not in ingress_guard.stdout or ' drop' not in ingress_guard.stdout
+
+- name: Check the ingress guard is enabled at boot
+  ansible.builtin.command:
+    argv: [systemctl, is-enabled, --quiet, meetup-public-firewall.service]
+  changed_when: false

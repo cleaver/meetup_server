@@ -1,6 +1,6 @@
 # Install the meetup controller
 
-Work through these steps on the Manjaro machine that runs `just up`. The Fedora recording workstation joins through the public Jitsi link. It needs a browser and an OBS profile with meeting-window video and call audio capture.
+Work through these steps on the Manjaro machine that runs `just up`. The provider-specific example uses Hetzner. For OVH, use [OVH.md](OVH.md) in place of step 3 and the Hetzner-specific monitoring instructions in step 8. The Fedora recording workstation joins through the public Jitsi link. It needs a browser and an OBS profile with meeting-window video and call audio capture.
 
 ## 1. Check the controller tools
 
@@ -28,7 +28,8 @@ Keep these example settings or edit them now:
 | --- | --- |
 | `project_slug` | `elixir-meetup`, the short prefix for event resources. |
 | `meetup_hostname`, `turn_hostname` | `exmtl.cheapstack.org` and `turn.exmtl.cheapstack.org`. |
-| `plans` | Ordered list of approved Hetzner server types and locations. The example tries Ashburn CPX31, Ashburn CPX41, then Hillsboro CPX31. Review pricing before the live run. |
+| `plans` | Existing Hetzner fallback list when no profile is selected. The example tries Ashburn CPX31, Ashburn CPX41, then Hillsboro CPX31. |
+| `profiles`, `default_profile` | Named provider and size choices. Set a default if desired or pass the name to `just up`. The OVH profiles use the shared `ovh` settings documented in [OVH.md](OVH.md). |
 
 In 1Password, open **Developer → Environments → MeetupServer**. Use the three-dot menu to copy the **Environment ID**. Add it to your JSON as `"onepassword_environment_id": "PASTE_COPIED_ID_HERE"`. Keep valid JSON, including commas between fields. Over the next steps you'll add three entries to this Environment using **Add secret**. Put the token itself in the Value field. [1Password Environment CLI reference](https://www.1password.dev/cli/reference/commands/run)
 
@@ -149,7 +150,7 @@ If you configured the 1Password Environment in step 2, you can skip the two vaul
 
 Confirm `meetup.json` contains your Zone ID, numeric SSH key ID, monitored ACME email and the intended hostnames. Check that your SSH private key, Certbot INI and encrypted `vault.yml` exist at their configured paths. Confirm staging issuance succeeded and that the controller is connected to Tailscale. The enrollment key should be fresh when you run the first allocation.
 
-For the Environment setup, verify that the variable names are available without displaying their values. Run this after adding a fresh enrollment key:
+For the Hetzner Environment setup, verify that the variable names are available without displaying their values. Run this after adding a fresh enrollment key:
 
 ```sh
 op run --environment 'PASTE_COPIED_ID_HERE' -- sh -c '

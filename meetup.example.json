@@ -10,8 +10,59 @@
   "acme_directory": "~/.local/state/meetup-acme",
   "acme_credentials": "~/.config/meetup/cloudflare-acme.ini",
   "plans": [
-    {"location": "ash", "type": "cpx31"},
-    {"location": "ash", "type": "cpx41"},
-    {"location": "hil", "type": "cpx31"}
-  ]
+    {
+      "location": "ash",
+      "type": "cpx31"
+    },
+    {
+      "location": "ash",
+      "type": "cpx41"
+    },
+    {
+      "location": "hil",
+      "type": "cpx31"
+    }
+  ],
+  "profiles": {
+    "hetzner-standard": {
+      "provider": "hetzner",
+      "plans": [
+        {
+          "location": "ash",
+          "type": "cpx31"
+        },
+        {
+          "location": "ash",
+          "type": "cpx41"
+        },
+        {
+          "location": "hil",
+          "type": "cpx31"
+        }
+      ]
+    },
+    "ovh-light": {
+      "provider": "ovh",
+      "flavor": "d2-4"
+    },
+    "ovh-standard": {
+      "provider": "ovh",
+      "flavor": "d2-8"
+    },
+    "ovh-peak": {
+      "provider": "ovh",
+      "flavor": "b3-32"
+    }
+  },
+  "ovh": {
+    "cloud": "meetup-ovh",
+    "project_id": "replace-with-openstack-project-id",
+    "region": "replace-with-available-beauharnois-region",
+    "image": "replace-with-debian-13-image-id",
+    "key_name": "meetup-controller",
+    "network": "Ext-Net",
+    "security_group_id": "replace-with-ovh-security-group-id",
+    "ssh_user": "debian",
+    "firewall_mode": "security_group"
+  }
 }

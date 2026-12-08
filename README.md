@@ -1,12 +1,12 @@
 # Ephemeral Meetup Server
 
-Ansible deploys a pinned Jitsi Meet stack on an event VM. A local runner reconciles the VM, firewall, certificates and Cloudflare records. Organizer accounts are seeded into an event-local Keycloak realm. Guests use the event URL from Guild and wait for an organizer to open the conference. The Fedora workstation records with OBS.
+Ansible deploys a pinned Jitsi Meet stack on a Hetzner or OVHcloud Public Cloud event VM. A local runner reconciles the VM, firewall, certificates and Cloudflare records. Organizer accounts are seeded into an event-local Keycloak realm. Guests use the event URL from Guild and wait for an organizer to open the conference. The Fedora workstation records with OBS.
 
 See [REQUIREMENTS.md](REQUIREMENTS.md) for scope, pricing, and the full rehearsal criteria.
 
 ## Installation
 
-Follow [INSTALL.md](INSTALL.md) on the Manjaro controller before your first rehearsal. The guide covers controller tools, private configuration, provider credentials, Tailscale, the Certbot staging test and Ansible Vault.
+Follow [INSTALL.md](INSTALL.md) on the Manjaro controller before your first rehearsal. The guide covers controller tools, private configuration, Tailscale, the Certbot staging test and Ansible Vault. Follow [OVH.md](OVH.md) to add OVH credentials and profiles.
 
 ## Publish the Guild meeting link
 
@@ -37,21 +37,21 @@ Note the time, the exact browser message, and whether you were the organizer or 
 
 ## Bring up and tear down
 
-Use a fresh event ID and future expiry timestamp with an explicit UTC offset:
+Use a fresh event ID and future expiry timestamp with an explicit UTC offset. Add a profile name as the third argument on the first run to choose a provider and size. Retries and teardown use the saved provider. For example:
 
 ```sh
-just up rehearsal YYYY-MM-DDTHH:MM:SS-05:00
-just status
+just up rehearsal YYYY-MM-DDTHH:MM:SS-05:00 ovh-standard
+just status-ovh ovh-standard
 just down rehearsal
 just down rehearsal --apply
 ```
 
-For an independently verified first SSH connection, use `just allocate EVENT EXPIRY` instead of the initial `just up`. It creates the billable VM and prints the tailnet IP and known-hosts file path. Get the VM's SSH public host key through Hetzner Console, add a known-hosts line for that tailnet IP, then run `just up EVENT`. A direct `just up` accepts the first host key it sees for a new event and rejects later changes.
+For an independently verified first SSH connection, use `just allocate EVENT EXPIRY [PROFILE]` instead of the initial `just up`. It creates the billable VM and prints the tailnet IP and known-hosts file path. Get the VM's SSH public host key through Hetzner Console, add a known-hosts line for that tailnet IP, then run `just up EVENT`. A direct `just up` accepts the first host key it sees for a new event and rejects later changes.
 
 If public DNS passes and the local DNS warning appears, your resolver may still have a cached answer from before the A records were published. Try the meeting link from a phone on cellular data or use a browser configured for Cloudflare Secure DNS. The 60-second A-record TTL applies after a resolver has seen the record. An earlier negative answer can have a longer TTL.
 
 Re-run `just up rehearsal` after a recoverable interruption, ideally before hosting begins. Keep one controller per hostname. After deployment, explicitly prove organizer login, moderator actions, anonymous guest wait and admission, UDP bridge media, and TURN/TLS media on a UDP-blocked client. Use at least three browsers across independent networks and check actual WebRTC ICE candidates. Join from Fedora and verify a short recording before the meetup. Before `just down rehearsal --apply`, close the meeting and verify the recording and its backup.
 
-For forgotten resources, run `just status` periodically from the controller. On an unattended runner, supply a dedicated read-only `HCLOUD_TOKEN` through its secret store and run `python3 scripts/meetup.py status`. In either case, alert on nonzero exit. It checks project servers, firewalls and event-tagged Primary IPs for overdue expiry labels. If teardown reports a remaining Primary IP, inspect it in Console. No optional volumes, snapshots, backups or recorder are allocated by this version.
+For forgotten resources, run `just status` for Hetzner or `just status-ovh PROFILE` for OVH. The following read-only token instructions apply to Hetzner. See [OVH monitoring setup](OVH.md#5-rehearse-bring-up-and-teardown) for OVH. On an unattended runner, supply a dedicated read-only `HCLOUD_TOKEN` through its secret store and run `python3 scripts/meetup.py status`. In either case, alert on nonzero exit. It checks project servers, firewalls and event-tagged Primary IPs for overdue expiry labels. If teardown reports a remaining Primary IP or OVH public port, inspect it in the provider console. No optional volumes, snapshots, backups or recorder are allocated by this version.
 
-If the event manifest is lost, reconcile IDs in Hetzner Console and verify ownership in Cloudflare before resuming automation. Preserve the production ACME directory independently of event state. Review Ansible, the live API responses and the meeting client checks in the first authorized rehearsal before relying on this for an event.
+If the event manifest is lost, reconcile IDs in the provider console and verify ownership in Cloudflare before resuming automation. Preserve the production ACME directory independently of event state. Review Ansible, the live API responses and the meeting client checks in the first authorized rehearsal before relying on this for an event.

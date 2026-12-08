@@ -8,3 +8,6 @@ __pycache__/
 /.env.1password
 /.env.1password-status
 /.env.1password-tailscale
+
+/openrc.sh
+/openrc.sh.*

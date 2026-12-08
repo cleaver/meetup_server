@@ -146,6 +146,47 @@ def save_manifest(manifest):
     path.replace(STATE / "event.json")
 
 
+def select_profile(config, requested, manifest):
+    if manifest:
+        if requested and requested != manifest.get("profile_name"):
+            raise RuntimeError("An existing event cannot change its provider or profile")
+        if "profile" in manifest:
+            return manifest["profile"]
+        # Manifests from before profiles belong to the original Hetzner path.
+        return {"provider": "hetzner", "plans": config.get("plans", []),
+                "ssh_key_id": config.get("ssh_key_id")}
+    name = requested or config.get("default_profile")
+    if not name:
+        return {"provider": "hetzner", "plans": config["plans"], "ssh_key_id": config["ssh_key_id"]}
+    profile = dict(config["profiles"][name])
+    provider = profile.get("provider")
+    if provider == "hetzner":
+        profile.setdefault("ssh_key_id", config.get("ssh_key_id"))
+        if not profile["ssh_key_id"] or not profile.get("plans"):
+            raise ValueError("A Hetzner profile needs plans and an SSH key ID")
+    elif provider == "ovh":
+        profile = {**config.get("ovh", {}), **profile}
+        required = ("cloud", "project_id", "region", "flavor", "image", "key_name",
+                    "network", "security_group_id", "ssh_user")
+        if any(not profile.get(key) or str(profile[key]).startswith("replace-") for key in required):
+            raise ValueError("Complete the OVH profile fields described in OVH.md")
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]*", profile["ssh_user"]):
+            raise ValueError("Invalid OVH SSH username")
+        if profile.get("firewall_mode", "security_group") not in {"security_group", "host"}:
+            raise ValueError("OVH firewall_mode must be security_group or host")
+        profile = {key: profile[key] for key in (*required, "provider", "status_cloud", "firewall_mode")
+                   if key in profile}
+    else:
+        raise ValueError("Profile provider must be hetzner or ovh")
+    return profile
+
+
+def ovh_backend():
+    # Loaded only for OVH. Hetzner keeps its standard-library-only controller path.
+    import ovh_provider
+    return ovh_provider
+
+
 def manifest_for(args, config):
     manifest = read_manifest()
     identity = {"event": args.event, "zone": config["cloudflare_zone_id"],
@@ -154,12 +195,16 @@ def manifest_for(args, config):
     if manifest and any(manifest.get(key) != value for key, value in identity.items()):
         raise RuntimeError("An event with another identity owns the local manifest")
     if manifest or args.command == "down":
+        if manifest:
+            select_profile(config, args.profile, manifest)
         return manifest
+    profile = select_profile(config, args.profile, None)
     expires = datetime.fromisoformat(args.expires)
     if expires.utcoffset() is None or expires <= datetime.now(timezone.utc):
         raise ValueError("Expiry must be a future timestamp with an explicit timezone")
     manifest = {**identity, "expiry": str(int(expires.timestamp())),
-                "tailnet_name": f"meetup-{secrets.token_hex(8)}"}
+                "tailnet_name": f"meetup-{secrets.token_hex(8)}",
+                "profile_name": args.profile or config.get("default_profile"), "profile": profile}
     save_manifest(manifest)
     return manifest
 
@@ -171,7 +216,7 @@ def remember_id(manifest, key, resource):
     save_manifest(manifest)
 
 
-def tailscale_bootstrap(hostname, auth_key):
+def tailscale_bootstrap(hostname, auth_key, *, host_firewall=False):
     if not re.fullmatch(r"tskey-auth-[A-Za-z0-9-]+", auth_key):
         raise ValueError("Set TAILSCALE_AUTH_KEY to a fresh ephemeral Tailscale auth key")
     # Cloud-init launches this as root. Keep the one-time key out of its command log.
@@ -194,6 +239,20 @@ tailscale up --auth-key=file:"$key" --hostname="$1" --timeout=60s
         }],
         "runcmd": [["/bin/sh", "-c", script, "meetup-bootstrap", hostname]],
     }
+    if host_firewall:
+        harden = "/usr/local/sbin/meetup-setup-firewall"
+        config["ssh_pwauth"] = False
+        config["bootcmd"] = [[
+            "cloud-init-per", "once", "meetup-hold-ssh",
+            "systemctl", "mask", "--runtime", "--now", "ssh.service", "ssh.socket",
+        ]]
+        config["write_files"].append({
+            "path": harden, "permissions": "0700",
+            "content": (ROOT / "scripts" / "ovh-host-firewall.sh").read_text(),
+        })
+        config["runcmd"][0][2] = script.replace(
+            "apt-get update\n", f"apt-get update\n{harden}\n", 1
+        )
     return "#cloud-config\n" + json.dumps(config)
 
 
@@ -336,7 +395,7 @@ def known_hosts_path(manifest):
     return STATE / f"{manifest['event']}-{manifest['server_id']}.known_hosts"
 
 
-def deploy(config, manifest, ip, ssh_ip, lineage):
+def deploy(config, manifest, ip, ssh_ip, lineage, ssh_user="root"):
     ssh_key = Path(config["ssh_private_key"]).expanduser().resolve()
     known_hosts = known_hosts_path(manifest)
     ssh_options = [
@@ -347,7 +406,7 @@ def deploy(config, manifest, ip, ssh_ip, lineage):
         "-o", "ConnectTimeout=10",
     ]
     probe = subprocess.run(
-        ["ssh", *ssh_options, "-i", str(ssh_key), f"root@{ssh_ip}", "true"],
+        ["ssh", *ssh_options, "-i", str(ssh_key), f"{ssh_user}@{ssh_ip}", "true"],
         capture_output=True, text=True,
     )
     if probe.returncode:
@@ -361,10 +420,11 @@ def deploy(config, manifest, ip, ssh_ip, lineage):
         raise RuntimeError(f"Tailnet SSH preflight failed: {detail}")
     inventory = STATE / "inventory.json"
     inventory.write_text(json.dumps({"meetup": {"hosts": {"event": {
-        "ansible_host": ssh_ip, "ansible_user": "root", "ansible_ssh_common_args": shlex.join(ssh_options),
+        "ansible_host": ssh_ip, "ansible_user": ssh_user, "ansible_ssh_common_args": shlex.join(ssh_options),
         "ansible_ssh_private_key_file": str(ssh_key), "meetup_ip": ip,
         "meetup_hostname": manifest["hostnames"][0], "turn_hostname": manifest["hostnames"][1],
         "certificate_directory": str(lineage),
+        "meetup_host_firewall": manifest.get("profile", {}).get("firewall_mode") == "host",
     }}}}))
     subprocess.run([
         "ansible-playbook", "-i", str(inventory), str(ROOT / "ansible/deploy.yml"),
@@ -418,7 +478,7 @@ def check_public_services(hostnames, ip):
         raise RuntimeError("TURN TLS handshake failed")
 
 
-def up(api, cf, config, name, labels, manifest, allocate_only):
+def up(api, cf, config, name, labels, manifest, allocate_only, profile):
     auth_key = os.environ.pop("TAILSCALE_AUTH_KEY", "")
     if not manifest.get("tailnet_name"):
         raise RuntimeError("This event predates tailnet SSH. Tear it down before provisioning again.")
@@ -439,41 +499,71 @@ def up(api, cf, config, name, labels, manifest, allocate_only):
             if not path.is_file():
                 raise RuntimeError(f"Missing required controller file: {path}")
         lineage = certificate(config, manifest["hostnames"])
-    server = by_name(api, "servers", name, labels)
-    if server:
+    if profile["provider"] == "ovh":
+        backend = ovh_backend()
+        server = backend.find_event(api, name, labels, manifest)
+        if not server:
+            if "server_id" in manifest:
+                raise RuntimeError("Recorded OVH server is missing. Reconcile teardown before recreating.")
+            server = backend.create_event(
+                api, profile, name, labels, tailscale_bootstrap(
+                    manifest["tailnet_name"], auth_key, host_firewall=profile.get("firewall_mode") == "host"
+                )
+            )
+        remember_id(manifest, "server_id", {"id": server.id})
+        ip, port_id = backend.wait_for_address(api, profile, server)
+        if ip != manifest.get("ip", ip) or port_id != manifest.get("public_port_id", port_id):
+            raise RuntimeError("OVH public endpoint changed outside the event manifest")
+        manifest.update(ip=ip, public_port_id=port_id)
+        save_manifest(manifest)
+    else:
+        server = by_name(api, "servers", name, labels)
+        if server:
+            remember_id(manifest, "server_id", server)
+        user_data = None
+        if not server and "server_id" not in manifest:
+            user_data = tailscale_bootstrap(manifest["tailnet_name"], auth_key)
+        firewall = reconcile_firewall(api, name, labels, manifest, server)
+        if not server:
+            if "server_id" in manifest:
+                raise RuntimeError("Recorded server is missing. Reconcile teardown before recreating.")
+            server, action = create_server(api, profile, name, labels, firewall, user_data)
+            remember_id(manifest, "server_id", server)
+            wait_action(api, action)
         remember_id(manifest, "server_id", server)
-    user_data = None
-    if not server and "server_id" not in manifest:
-        user_data = tailscale_bootstrap(manifest["tailnet_name"], auth_key)
-    firewall = reconcile_firewall(api, name, labels, manifest, server)
-    if not server:
-        if "server_id" in manifest:
-            raise RuntimeError("Recorded server is missing. Reconcile teardown before recreating.")
-        server, action = create_server(api, config, name, labels, firewall, user_data)
-        remember_id(manifest, "server_id", server)
-        wait_action(api, action)
-    remember_id(manifest, "server_id", server)
-    server = api.request("GET", f"/servers/{server['id']}")["server"]
-    net = server["public_net"]
-    if firewall["id"] not in {item["id"] for item in net["firewalls"]}:
-        raise RuntimeError("Event firewall is absent from the server")
-    ip = str(ipaddress.IPv4Address(net["ipv4"]["ip"]))
-    manifest["ip"] = ip
-    save_manifest(manifest)
-    track_primary_ip(api, server, labels, manifest)
+        server = api.request("GET", f"/servers/{server['id']}")["server"]
+        net = server["public_net"]
+        if firewall["id"] not in {item["id"] for item in net["firewalls"]}:
+            raise RuntimeError("Event firewall is absent from the server")
+        ip = str(ipaddress.IPv4Address(net["ipv4"]["ip"]))
+        manifest["ip"] = ip
+        save_manifest(manifest)
+        track_primary_ip(api, server, labels, manifest)
     ssh_ip = wait_for_tailnet(manifest, tag)
     if allocate_only:
         print(f"Allocated server {server['id']} at tailnet address {ssh_ip}. Expected known-hosts file: "
               f"{known_hosts_path(manifest)}")
         return
-    deploy(config, manifest, ip, ssh_ip, lineage)
+    deploy(config, manifest, ip, ssh_ip, lineage, profile.get("ssh_user", "root"))
     wait_for_check("Checking public HTTPS and TURN TLS by IP", check_public_services, manifest["hostnames"], ip)
+    if profile.get("firewall_mode") == "host":
+        verify_public_ssh_blocked(ip)
     print("Publishing event DNS records", flush=True)
     for hostname in manifest["hostnames"]:
         manage_dns(cf, manifest["zone"], hostname, name, ip)
     wait_for_check("Waiting for public DNS", check_public_dns, manifest["hostnames"], ip)
     warn_local_dns(manifest["hostnames"], ip)
     print("Deployed. Complete the browser, media and TURN rehearsal before opening the meeting.")
+
+
+def verify_public_ssh_blocked(ip):
+    print("Checking that public SSH is blocked", flush=True)
+    try:
+        with socket.create_connection((ip, 22), timeout=4):
+            pass
+    except (TimeoutError, ConnectionRefusedError, ConnectionResetError):
+        return
+    raise RuntimeError("Public TCP 22 is reachable. DNS publication stopped.")
 
 
 def wait_for_check(message, check, hostnames, ip):
@@ -489,6 +579,43 @@ def wait_for_check(message, check, hostnames, ip):
             time.sleep(10)
         else:
             return
+
+
+def withdraw_dns(cf, name, manifest, server_exists):
+    for hostname in manifest["hostnames"]:
+        record = dns_record(cf, manifest["zone"], hostname)
+        if record and (record.get("comment") != f"{LABEL}: {name}"
+                       or record.get("content") != manifest.get("ip")):
+            raise RuntimeError(f"Cloudflare record for {hostname} is outside this event")
+    withdrawn = False
+    for hostname in manifest["hostnames"]:
+        withdrawn |= manage_dns(cf, manifest["zone"], hostname, name, manifest.get("ip"), remove=True)
+    if server_exists and withdrawn:
+        time.sleep(DNS_TTL)
+
+
+def down_ovh(api, cf, name, labels, manifest, apply):
+    backend = ovh_backend()
+    server = backend.find_event(api, name, labels, manifest)
+    if server:
+        remember_id(manifest, "server_id", {"id": server.id})
+        ports = backend.public_ports(api, manifest["profile"], server)
+        if len(ports) > 1:
+            raise RuntimeError("Ambiguous OVH public ports. Inspect the event in the console.")
+        if ports:
+            remember_id(manifest, "public_port_id", {"id": ports[0].id})
+    print(f"OVH event {name}, server {manifest.get('server_id')}, public port "
+          f"{manifest.get('public_port_id')}, IPv4 {manifest.get('ip')}")
+    if not apply:
+        print("Preview. Verify your local recording, then repeat with --apply.")
+        return
+    withdraw_dns(cf, name, manifest, server is not None)
+    if server:
+        backend.delete_event(api, server)
+    if port_id := manifest.get("public_port_id"):
+        backend.verify_port_released(api, port_id)
+    (STATE / "event.json").unlink()
+    print("OVH teardown completed.")
 
 
 def down(api, cf, name, labels, manifest, apply):
@@ -509,17 +636,7 @@ def down(api, cf, name, labels, manifest, apply):
     if not apply:
         print("Preview. Verify your local recording, then repeat with --apply.")
         return
-    # Validate both DNS names before changing either.
-    for hostname in manifest["hostnames"]:
-        record = dns_record(cf, manifest["zone"], hostname)
-        if record and (record.get("comment") != f"{LABEL}: {name}"
-                       or record.get("content") != manifest.get("ip")):
-            raise RuntimeError(f"Cloudflare record for {hostname} is outside this event")
-    withdrawn = False
-    for hostname in manifest["hostnames"]:
-        withdrawn |= manage_dns(cf, manifest["zone"], hostname, name, manifest.get("ip"), remove=True)
-    if server and withdrawn:
-        time.sleep(DNS_TTL)
+    withdraw_dns(cf, name, manifest, server is not None)
     if server:
         response = api.request("DELETE", f"/servers/{server['id']}")
         wait_action(api, response.get("action"))
@@ -551,6 +668,7 @@ def watch_logs(service):
     if (host["meetup_ip"] != manifest.get("ip")
             or f"UserKnownHostsFile={known_hosts_path(manifest)}" not in options):
         raise RuntimeError("The SSH inventory does not belong to the current event")
+    user = host.get("ansible_user", "root")
     if service in {"nginx", "coturn"}:
         remote = shlex.join(["journalctl", "-u", service, "-n", "50", "-f", "--no-pager"])
     else:
@@ -565,11 +683,37 @@ def watch_logs(service):
             "'{{ index .Config.Labels \"com.docker.compose.project.working_dir\" }}' meetup-web-1) "
             '&& cd "$directory" && exec ' + shlex.join(command)
         )
+    if user != "root":
+        remote = shlex.join(["sudo", "-n", "sh", "-c", remote])
     return subprocess.call([
         "ssh", "-t", "-o", "StrictHostKeyChecking=yes", *options,
         "-i", host["ansible_ssh_private_key_file"],
-        f"root@{ipaddress.IPv4Address(host['ansible_host'])}", remote,
+        f"{user}@{ipaddress.IPv4Address(host['ansible_host'])}", remote,
     ])
+
+
+def report_status(profile_name):
+    now = int(datetime.now(timezone.utc).timestamp())
+    if profile_name:
+        config = json.loads((ROOT / "meetup.json").read_text())
+        profile = select_profile(config, profile_name, None)
+        if profile["provider"] != "ovh":
+            raise ValueError("Use just status for Hetzner or just status-ovh PROFILE for OVH")
+        backend = ovh_backend()
+        client = backend.connect(profile, monitoring=True)
+        resources = (("OVH servers", backend.event_resources(client)),)
+    else:
+        client = API("https://api.hetzner.cloud/v1", os.environ["HCLOUD_TOKEN"])
+        resources = ((kind, client.resources(kind, label_selector=f"managed-by={LABEL}"))
+                     for kind in ("servers", "firewalls", "primary_ips"))
+    expired = False
+    for kind, items in resources:
+        for resource in items:
+            expiry = resource["labels"].get("expires", "")
+            stale = not expiry.isdigit() or int(expiry) <= now
+            expired |= stale
+            print(f"{kind} {resource['id']} {resource['name']} {'EXPIRED' if stale else 'active'}")
+    return int(expired)
 
 
 def main():
@@ -578,6 +722,7 @@ def main():
     parser.add_argument("command", choices=["up", "down", "status", "logs"])
     parser.add_argument("event", nargs="?")
     parser.add_argument("--expires")
+    parser.add_argument("--profile")
     parser.add_argument("--service", choices=["stack", "web", "prosody", "jicofo", "jvb", "keycloak", "nginx", "coturn"], default="stack")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--allocate-only", action="store_true")
@@ -588,17 +733,8 @@ def main():
         parser.error("--apply is available with down")
     if args.command == "logs":
         return watch_logs(args.service)
-    api = API("https://api.hetzner.cloud/v1", os.environ["HCLOUD_TOKEN"])
     if args.command == "status":
-        now = int(datetime.now(timezone.utc).timestamp())
-        expired = False
-        for kind in ("servers", "firewalls", "primary_ips"):
-            for resource in api.resources(kind, label_selector=f"managed-by={LABEL}"):
-                expiry = resource["labels"].get("expires", "")
-                stale = not expiry.isdigit() or int(expiry) <= now
-                expired |= stale
-                print(f"{kind} {resource['id']} {resource['name']} {'EXPIRED' if stale else 'active'}")
-        return int(expired)
+        return report_status(args.profile)
     if not args.event or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", args.event):
         parser.error("Use an event ID of at most 32 lowercase ASCII letters, digits or hyphens")
     if args.command == "up" and not args.expires and not (STATE / "event.json").exists():
@@ -620,8 +756,17 @@ def main():
         name = f"{config['project_slug']}-{args.event}"
         labels = {"managed-by": LABEL, "event": args.event, "project": config["project_slug"],
                   "expires": manifest["expiry"]}
+        profile = select_profile(config, args.profile, manifest)
+        provider = profile["provider"]
+        print(f"Event profile: {manifest.get('profile_name') or 'default'} ({provider})", flush=True)
+        if provider == "ovh":
+            api = ovh_backend().connect(profile)
+        else:
+            api = API("https://api.hetzner.cloud/v1", os.environ["HCLOUD_TOKEN"])
         if args.command == "up":
-            up(api, cf, config, name, labels, manifest, args.allocate_only)
+            up(api, cf, config, name, labels, manifest, args.allocate_only, profile)
+        elif provider == "ovh":
+            down_ovh(api, cf, name, labels, manifest, args.apply)
         else:
             down(api, cf, name, labels, manifest, args.apply)
     return 0
@@ -634,3 +779,11 @@ if __name__ == "__main__":
         sys.exit(130)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"meetup: {error}")
+    except Exception as error:
+        if not type(error).__module__.startswith(("openstack.", "keystoneauth1.")):
+            raise
+        # SDK errors may echo request details, including cloud-init contents.
+        status = getattr(error, "status_code", None)
+        detail = f", HTTP {status}" if status else ""
+        sys.exit(f"meetup: OVH OpenStack request failed ({type(error).__name__}{detail}). "
+                 "Check the project, region, quota and resource IDs in OVHcloud Console, then retry.")
